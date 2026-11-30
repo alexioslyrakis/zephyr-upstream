@@ -28,7 +28,6 @@
 #include <zephyr/drivers/interrupt_controller/riscv_plic.h>
 #include <zephyr/irq.h>
 
-#define PLIC_BASE_ADDR(n) DT_INST_REG_ADDR(n)
 /*
  * These registers' offset are defined in the RISCV PLIC specs, see:
  * https://github.com/riscv/riscv-plic-spec
@@ -77,15 +76,11 @@ typedef uint32_t plic_cpumask_t;
 
 typedef void (*riscv_plic_irq_config_func_t)(void);
 struct plic_config {
-	mem_addr_t prio;
-	mem_addr_t irq_en;
-	mem_addr_t reg;
-#ifdef CONFIG_PLIC_SUPPORTS_SOFT_INTERRUPT
-	mem_addr_t pend;
-#endif /* CONFIG_PLIC_SUPPORTS_SOFT_INTERRUPT */
-#ifdef CONFIG_PLIC_SUPPORTS_TRIG_TYPE
-	mem_addr_t trig;
-#endif /* CONFIG_PLIC_SUPPORTS_TRIG_TYPE */
+	DEVICE_MMIO_ROM;
+#ifdef DEVICE_MMIO_IS_IN_RAM
+	/* Size of the register region used by the contexts listed in the devicetree */
+	size_t mmio_size;
+#endif /* DEVICE_MMIO_IS_IN_RAM */
 	uint32_t max_prio;
 	/* Number of IRQs that the PLIC physically supports */
 	uint32_t riscv_ndev;
@@ -103,6 +98,7 @@ struct plic_stats {
 };
 
 struct plic_data {
+	DEVICE_MMIO_RAM;
 	struct k_spinlock lock;
 
 #ifdef CONFIG_PLIC_SHELL_IRQ_COUNT
@@ -158,7 +154,6 @@ static ALWAYS_INLINE uint32_t get_irq_cpumask(const struct device *dev, uint32_t
 
 static inline mem_addr_t get_context_en_addr(const struct device *dev, uint32_t cpu_num)
 {
-	const struct plic_config *config = dev->config;
 	uint32_t hartid;
 	/*
 	 * We want to return the irq_en address for the context of given hart.
@@ -168,23 +163,22 @@ static inline mem_addr_t get_context_en_addr(const struct device *dev, uint32_t 
 #else
 	hartid = arch_proc_id();
 #endif
-	return config->irq_en + get_hart_context(dev, hartid) * CONTEXT_ENABLE_SIZE;
+	return DEVICE_MMIO_GET(dev) + CONTEXT_ENABLE_BASE +
+	       get_hart_context(dev, hartid) * CONTEXT_ENABLE_SIZE;
 }
 
 static inline mem_addr_t get_claim_complete_addr(const struct device *dev)
 {
-	const struct plic_config *config = dev->config;
-
 	/*
 	 * We want to return the claim complete addr for the hart's context.
 	 */
 
-	return config->reg + get_hart_context(dev, arch_proc_id()) * CONTEXT_SIZE + CONTEXT_CLAIM;
+	return DEVICE_MMIO_GET(dev) + CONTEXT_BASE +
+	       get_hart_context(dev, arch_proc_id()) * CONTEXT_SIZE + CONTEXT_CLAIM;
 }
 
 static inline mem_addr_t get_threshold_priority_addr(const struct device *dev, uint32_t cpu_num)
 {
-	const struct plic_config *config = dev->config;
 	uint32_t hartid;
 
 #if CONFIG_MP_MAX_NUM_CPUS > 1
@@ -193,15 +187,13 @@ static inline mem_addr_t get_threshold_priority_addr(const struct device *dev, u
 	hartid = arch_proc_id();
 #endif
 
-	return config->reg + (get_hart_context(dev, hartid) * CONTEXT_SIZE);
+	return DEVICE_MMIO_GET(dev) + CONTEXT_BASE + (get_hart_context(dev, hartid) * CONTEXT_SIZE);
 }
 
 #ifdef CONFIG_PLIC_SUPPORTS_SOFT_INTERRUPT
 static inline mem_addr_t get_pending_reg(const struct device *dev, uint32_t local_irq)
 {
-	const struct plic_config *config = dev->config;
-
-	return config->pend + local_irq_to_reg_offset(local_irq);
+	return DEVICE_MMIO_GET(dev) + CONTEXT_PENDING_BASE + local_irq_to_reg_offset(local_irq);
 }
 #endif /* CONFIG_PLIC_SUPPORTS_SOFT_INTERRUPT */
 
@@ -236,8 +228,8 @@ static inline const struct device *get_plic_dev_from_irq(uint32_t irq)
  */
 static uint32_t riscv_plic_irq_trig_val(const struct device *dev, uint32_t local_irq)
 {
-	const struct plic_config *config = dev->config;
-	mem_addr_t trig_addr = config->trig + local_irq_to_reg_offset(local_irq);
+	mem_addr_t trig_addr = DEVICE_MMIO_GET(dev) + CONFIG_PLIC_TRIG_TYPE_REG_OFFSET +
+			       local_irq_to_reg_offset(local_irq);
 	uint32_t offset = local_irq * CONFIG_PLIC_TRIG_TYPE_BITWIDTH;
 
 	return sys_read32(trig_addr) & GENMASK(offset + CONFIG_PLIC_TRIG_TYPE_BITWIDTH - 1, offset);
@@ -378,7 +370,7 @@ void riscv_plic_set_priority(uint32_t irq, uint32_t priority)
 	const struct device *dev = get_plic_dev_from_irq(irq);
 	const struct plic_config *config = dev->config;
 	const uint32_t local_irq = irq_from_level_2(irq);
-	mem_addr_t prio_addr = config->prio + (local_irq * sizeof(uint32_t));
+	mem_addr_t prio_addr = DEVICE_MMIO_GET(dev) + (local_irq * sizeof(uint32_t));
 
 	if (priority > config->max_prio) {
 		priority = config->max_prio;
@@ -581,7 +573,7 @@ static void plic_irq_handler(const struct device *dev)
 	 * The PLIC only takes a source above the threshold, so raising it to
 	 * this source's priority lets only higher priority sources preempt.
 	 */
-	sys_write32(sys_read32(config->prio + local_irq * sizeof(uint32_t)), thres_addr);
+	sys_write32(sys_read32(DEVICE_MMIO_GET(dev) + local_irq * sizeof(uint32_t)), thres_addr);
 	arch_irq_unlock(RV_STATUS_IE);
 #endif /* CONFIG_RISCV_NESTED_INTERRUPTS */
 
@@ -625,7 +617,20 @@ static int plic_init(const struct device *dev)
 	const struct plic_config *config = dev->config;
 	mem_addr_t en_addr, thres_prio_addr;
 #if !defined(CONFIG_PLIC_WARM_BOOT)
-	mem_addr_t prio_addr = config->prio;
+	mem_addr_t prio_addr;
+#endif
+
+#ifdef DEVICE_MMIO_IS_IN_RAM
+	/*
+	 * The devicetree reg region covers the maximum number of contexts allowed by the
+	 * PLIC specification. Map only the registers up to the last context in use.
+	 */
+	device_map(DEVICE_MMIO_RAM_PTR(dev), DEVICE_MMIO_ROM_PTR(dev)->phys_addr,
+		   MIN(config->mmio_size, DEVICE_MMIO_ROM_PTR(dev)->size), K_MEM_CACHE_NONE);
+#endif /* DEVICE_MMIO_IS_IN_RAM */
+
+#if !defined(CONFIG_PLIC_WARM_BOOT)
+	prio_addr = DEVICE_MMIO_GET(dev);
 #endif
 
 	/* Iterate through each of the contexts, HART + PRIV */
@@ -958,17 +963,18 @@ SHELL_CMD_REGISTER(plic, &plic_cmds, "PLIC shell commands", NULL);
 	INTC_PLIC_STATIC const uint32_t plic_hart_contexts_##n[DT_CHILD_NUM(DT_PATH(cpus))] = {    \
 		LISTIFY(DT_INST_NUM_IRQS(n), HART_CONTEXTS, (), n)}
 
+#ifdef DEVICE_MMIO_IS_IN_RAM
+#define PLIC_MMIO_SIZE_INIT(n) .mmio_size = CONTEXT_BASE + DT_INST_NUM_IRQS(n) * CONTEXT_SIZE,
+#else
+#define PLIC_MMIO_SIZE_INIT(n)
+#endif /* DEVICE_MMIO_IS_IN_RAM */
+
 #define PLIC_INTC_CONFIG_INIT(n)                                                                   \
 	PLIC_INTC_IRQ_FUNC_DECLARE(n);                                                             \
 	PLIC_HART_CONTEXT_DECLARE(n);                                                              \
 	static const struct plic_config plic_config_##n = {                                        \
-		.prio = PLIC_BASE_ADDR(n),                                                         \
-		.irq_en = PLIC_BASE_ADDR(n) + CONTEXT_ENABLE_BASE,                                 \
-		.reg = PLIC_BASE_ADDR(n) + CONTEXT_BASE,                                           \
-		IF_ENABLED(CONFIG_PLIC_SUPPORTS_SOFT_INTERRUPT,                                    \
-			   (.pend = PLIC_BASE_ADDR(n) + CONTEXT_PENDING_BASE,))                    \
-		IF_ENABLED(CONFIG_PLIC_SUPPORTS_TRIG_TYPE,                                         \
-			   (.trig = PLIC_BASE_ADDR(n) + CONFIG_PLIC_TRIG_TYPE_REG_OFFSET,))        \
+		DEVICE_MMIO_ROM_INIT(DT_DRV_INST(n)),                                              \
+		PLIC_MMIO_SIZE_INIT(n)                                                             \
 		.max_prio = DT_INST_PROP(n, riscv_max_priority),                                   \
 		.riscv_ndev = DT_INST_PROP(n, riscv_ndev),                                         \
 		.nr_irqs = PLIC_MIN_IRQ_NUM(n),                                                    \
