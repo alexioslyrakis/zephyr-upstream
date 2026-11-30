@@ -139,6 +139,14 @@ per-domain TLB management, avoiding full TLB flushes on domain switches.
 MMU-based stack guard pages are supported via
 :kconfig:option:`CONFIG_HW_STACK_PROTECTION`.
 
+With :kconfig:option:`CONFIG_RISCV_MMU_LARGE_PAGES` (enabled by default), each
+naturally aligned 2 MB or 1 GB block of a kernel mapping is mapped with a
+single megapage or gigapage page table entry instead of a table of 4 KB pages,
+which saves page tables and TLB entries for large mappings such as device MMIO
+regions.  The virtual address of a new kernel mapping is aligned accordingly.
+A large page is split into 4 KB pages when part of it is remapped or unmapped.
+Memory domain page tables always use 4 KB pages.
+
 MMU and S-mode current limitations
 ************************************
 
@@ -155,9 +163,6 @@ implementation:
 - **No demand paging**: All virtual memory mappings are established at boot.
   Page-fault driven demand paging (``CONFIG_DEMAND_PAGING``) is not
   implemented.
-
-- **No huge pages**: Only 4 KB leaf pages are used.  2 MB (megapage) and
-  1 GB (gigapage) superpage mappings are not supported.
 
 - **Static page table pool**: The number of page tables is fixed at build
   time via :kconfig:option:`CONFIG_MAX_XLAT_TABLES`.  There is no dynamic

@@ -1010,6 +1010,17 @@ config MAX_XLAT_TABLES
 	  Each table is 4KB in size. Increase this if you get
 	  "CONFIG_MAX_XLAT_TABLES is too small" errors.
 
+config RISCV_MMU_LARGE_PAGES
+	bool "Map aligned kernel memory with large pages"
+	default y
+	help
+	  Map each naturally aligned 2 MiB or 1 GiB block of a kernel mapping
+	  with a single megapage or gigapage page table entry instead of a
+	  table of 4 KiB pages. This reduces the number of translation tables
+	  and TLB entries needed for large mappings such as device MMIO
+	  regions. A large page is split into 4 KiB pages when part of it is
+	  remapped or unmapped. Memory domain mappings always use 4 KiB pages.
+
 config RISCV_MMU_ASID_BITS
 	int "Number of implemented ASID bits"
 	default 16

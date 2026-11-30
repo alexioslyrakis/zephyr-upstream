@@ -298,9 +298,53 @@ uintptr_t z_riscv_kernel_satp(void)
 	       ((uintptr_t)kernel_root_table >> PAGE_SIZE_SHIFT);
 }
 
+/* Size of the region mapped by one entry of a table at @level */
+#define LEVEL_MAP_SIZE(level) BIT(RISCV_PGLEVEL_SHIFT(level))
+
 /*
- * After unmapping a page at @va, walk the page table hierarchy from the root
- * and free any intermediate tables that have become empty (PTE count == 0).
+ * Table level of the largest pages used: 1 GiB pages (gigapages). Levels between it and the last
+ * level map 2 MiB pages (megapages). The 512 GiB leaves of the Sv48 root table are not used.
+ */
+#define LARGEST_PAGE_LEVEL (PGTABLE_LEVELS - 3)
+
+/*
+ * Replace the large leaf PTE @table[@index] at @level, which maps the block at virtual
+ * address @va, with a table of leaves of the next level mapping the same block with the
+ * same flags. Returns the new table. The translation is unchanged, so callers can then
+ * modify part of the block page by page.
+ * Must be called with xlat_lock held.
+ */
+static uint64_t *split_leaf(uint64_t *table, unsigned int index, int level, uintptr_t va)
+{
+	const pte_t leaf = table[index];
+	const pte_t flags = leaf & ~PTE_PPN_MASK;
+	const uintptr_t phys = pte_to_phys(leaf);
+	const size_t sub_size = LEVEL_MAP_SIZE(level + 1);
+	uint64_t *child = new_table();
+	unsigned int i;
+
+	__ASSERT(pte_is_leaf(leaf) && level < PGTABLE_LEVELS - 1, "not a large leaf");
+
+	for (i = 0U; i < RISCV_PGTABLE_ENTRIES; i++) {
+		child[i] = pte_create(phys + i * sub_size, flags);
+	}
+
+	/* Fill the child before the parent points to it. */
+	table[index] = pte_create((uintptr_t)child, PTE_TYPE_TABLE);
+	inc_table_ref(child);
+	adjust_table_usage(child, RISCV_PGTABLE_ENTRIES);
+
+	SFENCE_VMA_ADDR((void *)ROUND_DOWN(va, LEVEL_MAP_SIZE(level)));
+
+	LOG_DBG("split level %d leaf at VA:%p into table %p", level,
+		(void *)ROUND_DOWN(va, LEVEL_MAP_SIZE(level)), child);
+
+	return child;
+}
+
+/*
+ * After unmapping a page or a large page at @va, walk the page table hierarchy from the
+ * root and free any intermediate tables that have become empty (PTE count == 0).
  * Operates bottom-up: checks the deepest table first, then its parent.
  * Must be called with xlat_lock held.
  */
@@ -309,23 +353,26 @@ static void cleanup_unused_tables(uintptr_t va)
 	uint64_t *table = get_root_page_table();
 	uint64_t *tables[PGTABLE_LEVELS];
 	unsigned int indices[PGTABLE_LEVELS];
+	int depth = 0;
 	int level;
 
+	/* Record the table PTEs on the path to @va. */
 	for (level = 0; level < PGTABLE_LEVELS - 1; level++) {
 		unsigned int index = VPN(va, level);
 		pte_t pte = table[index];
 
+		if (!pte_is_valid(pte) || pte_is_leaf(pte)) {
+			break;
+		}
+
 		tables[level] = table;
 		indices[level] = index;
-
-		if (!pte_is_valid(pte) || pte_is_leaf(pte)) {
-			return;
-		}
+		depth = level + 1;
 
 		table = (uint64_t *)pte_to_phys(pte);
 	}
 
-	for (level = PGTABLE_LEVELS - 2; level >= 0; level--) {
+	for (level = depth - 1; level >= 0; level--) {
 		unsigned int index = indices[level];
 		uint64_t *current_table = (uint64_t *)pte_to_phys(tables[level][index]);
 		unsigned int table_idx = table_index(current_table);
@@ -344,30 +391,54 @@ static void cleanup_unused_tables(uintptr_t va)
  * Map a contiguous physical range [@phys, @phys+@size) to virtual address @va
  * in the page table rooted at @root, using leaf PTE flags @pte_flags.
  * Intermediate tables are allocated from the pool as needed.
+ *
+ * In the kernel page tables, each naturally aligned block of the range that a
+ * higher-level leaf can map (2 MiB or 1 GiB) is mapped with a single large leaf
+ * instead of a table of pages. Domain page tables are kept at page granularity
+ * so that partitions can be removed and the kernel mappings restored page by
+ * page. A large leaf covering only part of the range is split first.
+ *
  * @size and addresses must be PAGE_SIZE-aligned.
  * Must be called with xlat_lock held.
  */
 static void map_pages_into(uint64_t *root, uintptr_t va, uintptr_t phys, size_t size,
 			   pte_t pte_flags)
 {
+	const bool large_pages =
+		IS_ENABLED(CONFIG_RISCV_MMU_LARGE_PAGES) && (root == kernel_root_table);
 	size_t mapped = 0;
 
 	while (mapped < size) {
 		uint64_t *table = root;
+		size_t step = PAGE_SIZE;
 		int level;
 
 		for (level = 0; level < PGTABLE_LEVELS - 1; level++) {
+			const size_t block = LEVEL_MAP_SIZE(level);
 			unsigned int index = VPN(va, level);
 			pte_t pte = table[index];
+
+			if (large_pages && level >= LARGEST_PAGE_LEVEL && IS_ALIGNED(va, block) &&
+			    IS_ALIGNED(phys, block) && (size - mapped) >= block &&
+			    !pte_is_table(pte)) {
+				/* Map the whole block with one large leaf. */
+				set_pte(table, index, pte_create(phys, pte_flags));
+				SFENCE_VMA_ADDR((void *)va);
+				step = block;
+				goto next;
+			}
 
 			if (!pte_is_valid(pte)) {
 				uint64_t *new_child_table = new_table();
 
 				pte = pte_create((uintptr_t)new_child_table, PTE_TYPE_TABLE);
 				set_pte(table, index, pte);
+			} else if (pte_is_leaf(pte)) {
+				/* A large leaf covers only part of the range. */
+				table = split_leaf(table, index, level, va);
+				continue;
 			}
 
-			__ASSERT(pte_is_table(pte), "Expected table PTE at level %d", level);
 			table = (uint64_t *)pte_to_phys(pte);
 		}
 
@@ -377,17 +448,20 @@ static void map_pages_into(uint64_t *root, uintptr_t va, uintptr_t phys, size_t 
 		set_pte(table, leaf_index, leaf_pte);
 		SFENCE_VMA_ADDR((void *)va);
 
-		va += PAGE_SIZE;
-		phys += PAGE_SIZE;
-		mapped += PAGE_SIZE;
+next:
+		va += step;
+		phys += step;
+		mapped += step;
 	}
 }
 
 /*
  * Unmap the virtual range [@va, @va+@size) from the page table rooted at
  * @root by zeroing the corresponding leaf PTEs and issuing sfence.vma for
- * each unmapped page.  Empty intermediate tables are freed via
- * cleanup_unused_tables().  @size and @va must be PAGE_SIZE-aligned.
+ * each unmapped page.  A large leaf fully inside the range is removed as a
+ * whole; one only partly inside it is split first.  Empty intermediate
+ * tables are freed via cleanup_unused_tables().  @size and @va must be
+ * PAGE_SIZE-aligned.
  * Must be called with xlat_lock held.
  */
 static void unmap_pages_from(uint64_t *root, uintptr_t va, size_t size)
@@ -396,6 +470,7 @@ static void unmap_pages_from(uint64_t *root, uintptr_t va, size_t size)
 
 	while (unmapped < size) {
 		uint64_t *table = root;
+		size_t step = PAGE_SIZE;
 		int level;
 
 		for (level = 0; level < PGTABLE_LEVELS - 1; level++) {
@@ -408,8 +483,20 @@ static void unmap_pages_from(uint64_t *root, uintptr_t va, size_t size)
 			}
 
 			if (pte_is_leaf(pte)) {
-				LOG_DBG("Hugepage found at level %d - skipping", level);
-				goto next_page;
+				const size_t block = LEVEL_MAP_SIZE(level);
+
+				if (IS_ALIGNED(va, block) && (size - unmapped) >= block) {
+					set_pte(table, index, 0);
+					LOG_DBG("unmapped level %d leaf at VA:%p", level,
+						(void *)va);
+					SFENCE_VMA_ADDR((void *)va);
+					cleanup_unused_tables(va);
+					step = block;
+					goto next_page;
+				}
+
+				table = split_leaf(table, index, level, va);
+				continue;
 			}
 
 			table = (uint64_t *)pte_to_phys(pte);
@@ -429,8 +516,8 @@ static void unmap_pages_from(uint64_t *root, uintptr_t va, size_t size)
 		}
 
 next_page:
-		va += PAGE_SIZE;
-		unmapped += PAGE_SIZE;
+		va += step;
+		unmapped += step;
 	}
 }
 
@@ -587,6 +674,31 @@ unlock_and_return:
 	k_spin_unlock(&xlat_lock, key);
 	return result;
 }
+
+#ifdef CONFIG_RISCV_MMU_LARGE_PAGES
+/*
+ * Align the virtual address of a new kernel mapping to the largest page size
+ * that both the region size and the physical address allow, so that
+ * map_pages_into() can map it with large pages.
+ */
+size_t arch_virt_region_align(uintptr_t phys, size_t size)
+{
+	size_t alignment = CONFIG_MMU_PAGE_SIZE;
+	int level;
+
+	for (level = PGTABLE_LEVELS - 2; level >= LARGEST_PAGE_LEVEL; level--) {
+		const size_t block = LEVEL_MAP_SIZE(level);
+
+		if (size < block || !IS_ALIGNED(phys, block)) {
+			break;
+		}
+
+		alignment = block;
+	}
+
+	return alignment;
+}
+#endif /* CONFIG_RISCV_MMU_LARGE_PAGES */
 
 /**
  * Create essential kernel memory mappings
@@ -844,31 +956,43 @@ static int domain_privatize_kernel_text(uint64_t *domain_root)
 		uint64_t *private_l2;
 		unsigned int i;
 
-		if (!pte_is_valid(l1_pte) || pte_is_leaf(l1_pte)) {
+		if (!pte_is_valid(l1_pte)) {
 			continue;
-		}
-
-		private_l2 = new_table();
-		if (!private_l2) {
-			return -ENOMEM;
-		}
-		inc_table_ref(private_l2);
-		memcpy(private_l2, (void *)pte_to_phys(l1_pte), PAGE_SIZE);
-		private_l1[l1_idx] = pte_create((uintptr_t)private_l2, PTE_TYPE_TABLE);
-
-		/*
-		 * Initialize the PTE count to match the entries we copied
-		 * so that dec_pte_count() stays balanced when partitions
-		 * are unmapped later.
-		 */
-		for (i = 0; i < RISCV_PGTABLE_ENTRIES; i++) {
-			if (pte_is_valid(private_l2[i])) {
-				adjust_table_usage(private_l2, 1);
-			}
 		}
 
 		l1_base = ((uintptr_t)l0_idx << RISCV_PGLEVEL_SHIFT(0)) |
 			  ((uintptr_t)l1_idx << RISCV_PGLEVEL_SHIFT(1));
+
+		if (pte_is_leaf(l1_pte)) {
+			/*
+			 * A large page is shared with the kernel as is, unless
+			 * it covers kernel text: split it so that PTE_USER can
+			 * be set page by page below.
+			 */
+			if (l1_base >= rom_end || (l1_base + L1_MAP_SIZE) <= text_start) {
+				continue;
+			}
+			private_l2 = split_leaf(private_l1, l1_idx, 1, l1_base);
+		} else {
+			private_l2 = new_table();
+			if (!private_l2) {
+				return -ENOMEM;
+			}
+			inc_table_ref(private_l2);
+			memcpy(private_l2, (void *)pte_to_phys(l1_pte), PAGE_SIZE);
+			private_l1[l1_idx] = pte_create((uintptr_t)private_l2, PTE_TYPE_TABLE);
+
+			/*
+			 * Initialize the PTE count to match the entries we copied
+			 * so that dec_pte_count() stays balanced when partitions
+			 * are unmapped later.
+			 */
+			for (i = 0; i < RISCV_PGTABLE_ENTRIES; i++) {
+				if (pte_is_valid(private_l2[i])) {
+					adjust_table_usage(private_l2, 1);
+				}
+			}
+		}
 
 #if PGTABLE_LEVELS == 4
 		/*
@@ -882,25 +1006,34 @@ static int domain_privatize_kernel_text(uint64_t *domain_root)
 			unsigned int j;
 			uintptr_t l2_base;
 
-			if (!pte_is_valid(l2_pte) || pte_is_leaf(l2_pte)) {
+			if (!pte_is_valid(l2_pte)) {
 				continue;
 			}
 
-			private_l3 = new_table();
-			if (!private_l3) {
-				return -ENOMEM;
-			}
-			inc_table_ref(private_l3);
-			memcpy(private_l3, (void *)pte_to_phys(l2_pte), PAGE_SIZE);
-			private_l2[i] = pte_create((uintptr_t)private_l3, PTE_TYPE_TABLE);
+			l2_base = l1_base | ((uintptr_t)i << RISCV_PGLEVEL_SHIFT(2));
 
-			for (j = 0; j < RISCV_PGTABLE_ENTRIES; j++) {
-				if (pte_is_valid(private_l3[j])) {
-					adjust_table_usage(private_l3, 1);
+			if (pte_is_leaf(l2_pte)) {
+				/* See the Sv39 case above. */
+				if (l2_base >= rom_end ||
+				    (l2_base + LEVEL_MAP_SIZE(2)) <= text_start) {
+					continue;
+				}
+				private_l3 = split_leaf(private_l2, i, 2, l2_base);
+			} else {
+				private_l3 = new_table();
+				if (!private_l3) {
+					return -ENOMEM;
+				}
+				inc_table_ref(private_l3);
+				memcpy(private_l3, (void *)pte_to_phys(l2_pte), PAGE_SIZE);
+				private_l2[i] = pte_create((uintptr_t)private_l3, PTE_TYPE_TABLE);
+
+				for (j = 0; j < RISCV_PGTABLE_ENTRIES; j++) {
+					if (pte_is_valid(private_l3[j])) {
+						adjust_table_usage(private_l3, 1);
+					}
 				}
 			}
-
-			l2_base = l1_base | ((uintptr_t)i << RISCV_PGLEVEL_SHIFT(2));
 
 			for (j = 0; j < RISCV_PGTABLE_ENTRIES; j++) {
 				uintptr_t page_va =
@@ -1217,28 +1350,43 @@ static void restore_kernel_ptes(uint64_t *domain_root, uintptr_t va, size_t size
 	for (; va < end; va += PAGE_SIZE) {
 		uint64_t *k_tbl = kernel_root_table;
 		uint64_t *d_tbl = domain_root;
+		pte_t kp = 0;
 		int lv;
 
-		for (lv = 0; lv < PGTABLE_LEVELS - 1; lv++) {
-			unsigned int idx = VPN(va, lv);
-			pte_t kp = k_tbl[idx];
-			pte_t dp = d_tbl[idx];
+		/* Find the kernel leaf mapping this page, which may be a large page. */
+		for (lv = 0; lv < PGTABLE_LEVELS; lv++) {
+			kp = k_tbl[VPN(va, lv)];
 
-			if (!pte_is_valid(kp) || !pte_is_table(kp)) {
-				goto next_page;
+			if (!pte_is_valid(kp) || pte_is_leaf(kp)) {
+				break;
 			}
+			k_tbl = (uint64_t *)pte_to_phys(kp);
+		}
+
+		if (!pte_is_valid(kp) || !pte_is_leaf(kp)) {
+			continue;
+		}
+
+		if (lv < PGTABLE_LEVELS - 1) {
+			/* The page of the large kernel leaf at this address */
+			kp = pte_create(pte_to_phys(kp) + (va & (LEVEL_MAP_SIZE(lv) - 1)),
+					kp & ~PTE_PPN_MASK);
+		}
+
+		/* Domain partitions are mapped with pages, never with large leaves. */
+		for (lv = 0; lv < PGTABLE_LEVELS - 1; lv++) {
+			pte_t dp = d_tbl[VPN(va, lv)];
+
 			if (!pte_is_valid(dp) || !pte_is_table(dp)) {
 				goto next_page;
 			}
-			k_tbl = (uint64_t *)pte_to_phys(kp);
 			d_tbl = (uint64_t *)pte_to_phys(dp);
 		}
 
 		{
 			unsigned int li = VPN(va, PGTABLE_LEVELS - 1);
-			pte_t kp = k_tbl[li];
 
-			if (pte_is_valid(kp) && !pte_is_valid(d_tbl[li])) {
+			if (!pte_is_valid(d_tbl[li])) {
 				set_pte(d_tbl, li, kp);
 			}
 		}

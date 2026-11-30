@@ -50,6 +50,11 @@ Libraries / Subsystems
     :kconfig:option:`CONFIG_EXTRA_EXCEPTION_INFO` is enabled. The gdbstub
     coredump decoder was updated accordingly.
 
+  * riscv: the MMU maps each naturally aligned 2 MB or 1 GB block of a kernel
+    mapping with a single megapage or gigapage, which reduces the page tables
+    and TLB entries needed for large mappings such as device MMIO regions. See
+    :kconfig:option:`CONFIG_RISCV_MMU_LARGE_PAGES`.
+
   * xtensa: Thread-local storage can now be used on cores without a THREADPTR
     register, such as sample_controller32, by enabling
     :kconfig:option:`CONFIG_XTENSA_EMULATED_TLS`. Userspace is not supported in
