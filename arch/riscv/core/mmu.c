@@ -1491,4 +1491,9 @@ void arch_reserved_pages_update(void)
 	 */
 }
 
-SYS_INIT(arch_mem_init, PRE_KERNEL_1, CONFIG_KERNEL_INIT_PRIORITY_DEFAULT);
+/*
+ * Run before the PRE_KERNEL_1 device drivers: drivers map their MMIO regions
+ * with DEVICE_MMIO_MAP() in their init functions, which needs the kernel page
+ * tables.
+ */
+SYS_INIT(arch_mem_init, PRE_KERNEL_1, 0);
