@@ -7,6 +7,7 @@
 #include <zephyr/kernel/internal/mm.h>
 #include <zephyr/arch/riscv/csr.h>
 #include <zephyr/ztest.h>
+#include <kernel_arch_interface.h>
 
 #define PAGE_SIZE      CONFIG_MMU_PAGE_SIZE
 #define MEGAPAGE_SIZE  (PAGE_SIZE * 512U)
@@ -171,6 +172,30 @@ ZTEST(riscv_mmu_large_pages, test_map_unaligned_region)
 		      phys + MEGAPAGE_SIZE - PAGE_SIZE);
 
 	k_mem_unmap_phys_bare(va, MEGAPAGE_SIZE);
+}
+
+ZTEST(riscv_mmu_large_pages, test_unmap_across_hole)
+{
+	uint64_t *root = root_of_satp(z_riscv_kernel_satp());
+	uintptr_t base = (uintptr_t)buf;
+	uint8_t *va;
+
+	k_mem_map_phys_bare(&va, base, sizeof(buf), K_MEM_PERM_RW | K_MEM_CACHE_WB);
+	zassert_not_null(va);
+	k_mem_unmap_phys_bare(va, MEGAPAGE_SIZE);
+
+	/*
+	 * Start one page into the unmapped first block. The unmap must skip exactly to the end of
+	 * that block and still remove the first page of the second block.
+	 */
+	zassert_ok(arch_mem_unmap(va + PAGE_SIZE, MEGAPAGE_SIZE));
+
+	zassert_equal(walk(root, (uintptr_t)va + MEGAPAGE_SIZE, &(uint64_t){0}), -1);
+	check_mapping(root, (uintptr_t)va + MEGAPAGE_SIZE + PAGE_SIZE, LAST_LEVEL,
+		      base + MEGAPAGE_SIZE + PAGE_SIZE);
+
+	k_mem_unmap_phys_bare(va + MEGAPAGE_SIZE, MEGAPAGE_SIZE);
+	zassert_equal(walk(root, (uintptr_t)va + sizeof(buf) - PAGE_SIZE, &(uint64_t){0}), -1);
 }
 
 static void user_write(void *p1, void *p2, void *p3)

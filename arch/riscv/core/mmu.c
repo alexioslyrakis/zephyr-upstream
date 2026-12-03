@@ -477,17 +477,18 @@ static void unmap_pages_from(uint64_t *root, uintptr_t va, size_t size)
 		int level;
 
 		for (level = 0; level < PGTABLE_LEVELS - 1; level++) {
+			const size_t block = LEVEL_MAP_SIZE(level);
 			unsigned int index = VPN(va, level);
 			pte_t pte = table[index];
 
 			if (!pte_is_valid(pte)) {
+				/* Nothing is mapped in this block: skip to its end. */
 				LOG_DBG("No mapping at level %d for VA:%p", level, (void *)va);
+				step = block - (va & (block - 1));
 				goto next_page;
 			}
 
 			if (pte_is_leaf(pte)) {
-				const size_t block = LEVEL_MAP_SIZE(level);
-
 				if (IS_ALIGNED(va, block) && (size - unmapped) >= block) {
 					set_pte(table, index, 0);
 					LOG_DBG("unmapped level %d leaf at VA:%p", level,
