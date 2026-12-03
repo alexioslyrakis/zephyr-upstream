@@ -343,8 +343,8 @@ static uint64_t *split_leaf(uint64_t *table, unsigned int index, int level, uint
 }
 
 /*
- * After unmapping a page or a large page at @va, walk the page table hierarchy from the
- * root and free any intermediate tables that have become empty (PTE count == 0).
+ * After unmapping a page or a large page at @va, walk the kernel page tables from the root
+ * and free any intermediate tables that have become empty (PTE count == 0).
  * Operates bottom-up: checks the deepest table first, then its parent.
  * Must be called with xlat_lock held.
  */
@@ -459,13 +459,16 @@ next:
  * Unmap the virtual range [@va, @va+@size) from the page table rooted at
  * @root by zeroing the corresponding leaf PTEs and issuing sfence.vma for
  * each unmapped page.  A large leaf fully inside the range is removed as a
- * whole; one only partly inside it is split first.  Empty intermediate
- * tables are freed via cleanup_unused_tables().  @size and @va must be
- * PAGE_SIZE-aligned.
+ * whole; one only partly inside it is split first.  In the kernel page
+ * tables, empty intermediate tables are freed via cleanup_unused_tables().
+ * Domain tables are kept: restore_kernel_ptes() refills them afterwards, and
+ * their intermediate tables are not tracked by set_pte().  @size and @va must
+ * be PAGE_SIZE-aligned.
  * Must be called with xlat_lock held.
  */
 static void unmap_pages_from(uint64_t *root, uintptr_t va, size_t size)
 {
+	const bool kernel_tables = (root == kernel_root_table);
 	size_t unmapped = 0;
 
 	while (unmapped < size) {
@@ -490,7 +493,9 @@ static void unmap_pages_from(uint64_t *root, uintptr_t va, size_t size)
 					LOG_DBG("unmapped level %d leaf at VA:%p", level,
 						(void *)va);
 					SFENCE_VMA_ADDR((void *)va);
-					cleanup_unused_tables(va);
+					if (kernel_tables) {
+						cleanup_unused_tables(va);
+					}
 					step = block;
 					goto next_page;
 				}
@@ -511,7 +516,9 @@ static void unmap_pages_from(uint64_t *root, uintptr_t va, size_t size)
 				LOG_DBG("unmapped VA:%p -> PA:%p", (void *)va,
 					  (void *)pte_to_phys(leaf_pte));
 				SFENCE_VMA_ADDR((void *)va);
-				cleanup_unused_tables(va);
+				if (kernel_tables) {
+					cleanup_unused_tables(va);
+				}
 			}
 		}
 
